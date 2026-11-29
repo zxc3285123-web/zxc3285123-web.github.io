@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="한글 HWP·HWPX를 브라우저에서 바로 PDF로 변환하고 다운로드하세요.">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-mVYcb08drRRpdBpo6DWHTNSzKro80XduMey0Or3ezpo=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-JwodhdsZLtrWWjkk4+1+g4xRCGAjj2kZvbgDZsK6BSA=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
   <title>한글 PDF 변환</title>
   <style>
     :root { font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; color: #14243d; background: #f2f6ff; color-scheme: light; }
@@ -101,6 +101,8 @@
         <input type="file" id="file" accept=".hwp,.hwpx" multiple hidden>
       </div>
       <div class="batch-options">
+        <label><input id="page-image" type="checkbox" aria-describedby="page-image-note"> 표·글자가 잘릴 때 다른 방식으로 변환</label>
+        <p class="batch-selection" id="page-image-note">페이지를 이미지로 저장하므로 파일이 커질 수 있어요.</p>
         <label><input id="optimize" type="checkbox"> 변환 후 PDF 용량도 줄이기</label>
         <label><input id="choose-location" type="checkbox"> 자동 다운로드 대신 저장 위치 직접 선택</label>
         <p class="batch-selection" id="selection"></p>
@@ -1333,7 +1335,60 @@ End of NOTICE.
 
     const el = id => document.getElementById(id);
     const optimize = el('optimize');
+    const pageImage = el('page-image');
     let worker;
+
+    let layoutEngine;
+
+    function loadLayoutEngine() {
+      const packageUrl = 'https://cdn.jsdelivr.net/npm/@rhwp/core@0.9.1/';
+      layoutEngine ??= (async () => {
+        const wasm = await import(packageUrl + 'rhwp.js');
+        const context = document.createElement('canvas').getContext('2d');
+        globalThis.measureTextWidth = (font, text) => {
+          if (context.font !== font) context.font = font;
+          return context.measureText(text).width;
+        };
+        await wasm.default({ module_or_path: packageUrl + 'rhwp_bg.wasm' });
+        return wasm.HwpDocument;
+      })().catch(() => {
+        layoutEngine = undefined;
+        throw new Error('새 변환 엔진을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.');
+      });
+      return layoutEngine;
+    }
+
+    async function renderLayoutPdf(source, progress) {
+      const [HwpDocument, PDFDocument] = await Promise.all([loadLayoutEngine(), loadPdfLib()]);
+      const canvas = document.createElement('canvas');
+      let hwp;
+      try {
+        hwp = new HwpDocument(new Uint8Array(source));
+        const pageCount = hwp.pageCount();
+        if (!Number.isInteger(pageCount) || pageCount < 1) throw new Error('Empty document');
+        const pdf = await PDFDocument.create();
+        for (let index = 0; index < pageCount; index++) {
+          progress((index + 1) + ' / ' + pageCount + '쪽 그리는 중');
+          const { printSize: { width, height } } = JSON.parse(hwp.getPageInfo(index));
+          if (![width, height].every(value => Number.isFinite(value) && value > 0)) throw new Error('Invalid paper');
+          const scale = Math.min(2.5, Math.sqrt(7_000_000 / (width * height)), 5500 / Math.max(width, height));
+          hwp.renderPageToCanvasFilteredWithProfile(index, canvas, scale, 'all', 'print');
+          const png = await new Promise((resolve, reject) => {
+            canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Page snapshot failed')), 'image/png');
+          });
+          const image = await pdf.embedPng(await png.arrayBuffer());
+          const pointWidth = width * .75, pointHeight = height * .75;
+          const page = pdf.addPage([pointWidth, pointHeight]);
+          page.drawImage(image, { x: 0, y: 0, width: pointWidth, height: pointHeight });
+        }
+        return { bytes: await pdf.save(), pageCount };
+      } catch {
+        throw new Error('새 변환 방식에서 문서를 처리하지 못했어요. 원본이 한글에서 열리는지 확인해 주세요.');
+      } finally {
+        hwp?.free();
+        canvas.width = canvas.height = 0;
+      }
+    }
 
     function convertPdf(bytes, progress) {
       if (!worker) {
@@ -1375,11 +1430,13 @@ End of NOTICE.
     }
 
     bindBatch({
-      area: el('zone'), controls: [optimize], maxSize: 50_000_000,
+      area: el('zone'), controls: [optimize, pageImage], maxSize: 50_000_000,
       extensions: /\.(hwp|hwpx)$/i, archive: '변환한-PDF.zip', directPdf: true, autoStart: true,
       autoDownload: () => !el('choose-location').checked,
       async process(file, progress) {
-        const { bytes, pageCount } = await convertPdf(await file.arrayBuffer(), progress);
+        const source = await file.arrayBuffer();
+        if (pageImage.checked) progress('새 변환 엔진 준비 중');
+        const { bytes, pageCount } = await (pageImage.checked ? renderLayoutPdf(source, progress) : convertPdf(source, progress));
         const name = file.name.replace(/\.(hwp|hwpx)$/i, '') + '.pdf';
         let blob = new Blob([bytes], { type: 'application/pdf' });
         let message = pageCount + '쪽 · ' + formatBytes(blob.size);
