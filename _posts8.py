@@ -23,7 +23,7 @@ body="""
   <li><strong>노트북 여분 배터리</strong></li>
   <li><strong>드론 배터리</strong> — 본체에서 분리해야 합니다</li>
   <li><strong>전동공구 배터리</strong></li>
-  <li><strong>전자담배와 액상</strong> — 기기·액상 모두 위탁 금지</li>
+  <li><strong>전자담배 기기</strong> — 위탁 금지. 분리한 리필 액상은 액체류 및 도착지 반입 규정 적용</li>
   <li><strong>충전식 손난로</strong></li>
 </ul>
 
