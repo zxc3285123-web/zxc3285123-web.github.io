@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="한글 HWP·HWPX를 브라우저에서 바로 PDF로 변환하고 다운로드하세요.">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jmF4V8dbOPrnW7Y/aavV4fOjco+YvUHTsXMfKr1NB/o=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-LTT8OInyywXCvXN2J+v6XQE7GgQyq/yfPRC3HYbtWuU=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
   <title>한글 PDF 변환</title>
   <style>
     :root { font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; color: #14243d; background: #f2f6ff; color-scheme: light; }
@@ -1340,6 +1340,40 @@ End of NOTICE.
 
     let layoutEngine;
 
+    function loadVerifiedLayoutModule(moduleText) {
+      return new Promise((resolve, reject) => {
+        const match = /export\s*\{[^}]*\b([A-Za-z_$][\w$]*)\s+as\s+default\s*\}/.exec(moduleText)
+          ?? /export\s+default\s+([A-Za-z_$][\w$]*)\s*;/.exec(moduleText);
+        if (!match) {
+          reject(new Error('Print engine initializer unavailable'));
+          return;
+        }
+        const eventName = 'hwp-print-module-ready';
+        const moduleUrl = URL.createObjectURL(new Blob([moduleText,
+          '\nwindow.dispatchEvent(new CustomEvent(' + JSON.stringify(eventName) +
+            ', { detail: { default: ' + match[1] + ', HwpDocument } }));\n'
+        ], { type: 'text/javascript' }));
+        const script = document.createElement('script');
+        function finish(error, exports) {
+          clearTimeout(timer);
+          window.removeEventListener(eventName, ready);
+          script.remove();
+          URL.revokeObjectURL(moduleUrl);
+          if (error) reject(error);
+          else resolve(exports);
+        }
+        function ready(event) {
+          finish(null, event.detail);
+        }
+        const timer = setTimeout(() => finish(new Error('Print module timed out')), 15000);
+        script.type = 'module';
+        script.src = moduleUrl;
+        script.onerror = () => finish(new Error('Print module execution failed'));
+        window.addEventListener(eventName, ready, { once: true });
+        document.head.append(script);
+      });
+    }
+
     function loadLayoutEngine() {
       layoutEngine ??= (async () => {
         const context = document.createElement('canvas').getContext('2d');
@@ -1365,13 +1399,7 @@ End of NOTICE.
             ]);
             if (!moduleResponse.ok || !binaryResponse.ok) throw new Error('Print engine response unavailable');
             const [moduleText, binary] = await Promise.all([moduleResponse.text(), binaryResponse.arrayBuffer()]);
-            const moduleUrl = URL.createObjectURL(new Blob([moduleText], { type: 'text/javascript' }));
-            let wasm;
-            try {
-              wasm = await import(moduleUrl);
-            } finally {
-              URL.revokeObjectURL(moduleUrl);
-            }
+            const wasm = await loadVerifiedLayoutModule(moduleText);
             await wasm.default({ module_or_path: binary });
             if (typeof wasm.HwpDocument?.prototype.renderPageToCanvasFilteredWithProfile !== 'function') {
               throw new Error('Print renderer unavailable');
