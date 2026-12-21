@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="한글 HWP·HWPX를 브라우저에서 바로 PDF로 변환하고 다운로드하세요.">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-JwodhdsZLtrWWjkk4+1+g4xRCGAjj2kZvbgDZsK6BSA=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-4Cc3Xsvd/YBMzP8Jnw6y30VygxgSC13c1/fwMstrAdE=' 'sha256-+6kVUGJjskSIEgqdar+d5fGmjOvEkQvGzCMWyxxBEwk=' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' https:; style-src 'unsafe-inline' https:; connect-src https:; worker-src blob: https://cdn.jsdelivr.net; font-src blob: data: https:; img-src blob: data: https:; frame-src https:; base-uri 'none'; form-action 'none'">
   <title>한글 PDF 변환</title>
   <style>
     :root { font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; color: #14243d; background: #f2f6ff; color-scheme: light; }
@@ -1341,19 +1341,32 @@ End of NOTICE.
     let layoutEngine;
 
     function loadLayoutEngine() {
-      const packageUrl = 'https://cdn.jsdelivr.net/npm/@rhwp/core@0.9.1/';
       layoutEngine ??= (async () => {
-        const wasm = await import(packageUrl + 'rhwp.js');
         const context = document.createElement('canvas').getContext('2d');
         globalThis.measureTextWidth = (font, text) => {
           if (context.font !== font) context.font = font;
           return context.measureText(text).width;
         };
-        await wasm.default({ module_or_path: packageUrl + 'rhwp_bg.wasm' });
-        return wasm.HwpDocument;
-      })().catch(() => {
+        const sources = [
+          'https://cdn.jsdelivr.net/npm/@rhwp/core@0.9.1/',
+          'https://unpkg.com/@rhwp/core@0.9.1/'
+        ];
+        for (const url of sources) {
+          try {
+            const wasm = await import(url + 'rhwp.js');
+            await wasm.default({ module_or_path: url + 'rhwp_bg.wasm' });
+            if (typeof wasm.HwpDocument?.prototype.renderPageToCanvasFilteredWithProfile !== 'function') {
+              throw new Error('Print renderer unavailable');
+            }
+            return wasm.HwpDocument;
+          } catch (error) {
+            console.warn('HWP print renderer failed to load:', url, error);
+          }
+        }
+        throw new Error('잘림 보완 엔진을 불러오지 못했어요.');
+      })().catch(error => {
         layoutEngine = undefined;
-        throw new Error('새 변환 엔진을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.');
+        throw error;
       });
       return layoutEngine;
     }
@@ -1434,9 +1447,24 @@ End of NOTICE.
       extensions: /\.(hwp|hwpx)$/i, archive: '변환한-PDF.zip', directPdf: true, autoStart: true,
       autoDownload: () => !el('choose-location').checked,
       async process(file, progress) {
-        const source = await file.arrayBuffer();
-        if (pageImage.checked) progress('새 변환 엔진 준비 중');
-        const { bytes, pageCount } = await (pageImage.checked ? renderLayoutPdf(source, progress) : convertPdf(source, progress));
+        const preferLayout = pageImage.checked;
+        const first = preferLayout ? renderLayoutPdf : convertPdf;
+        const second = preferLayout ? convertPdf : renderLayoutPdf;
+        let output, alternativeUsed = false;
+        if (preferLayout) progress('잘림 보완 엔진 준비 중');
+        try {
+          output = await first(await file.arrayBuffer(), progress);
+        } catch (firstError) {
+          progress('다른 변환 방식으로 재시도 중');
+          try {
+            output = await second(await file.arrayBuffer(), progress);
+            alternativeUsed = true;
+          } catch (secondError) {
+            if (firstError.message === secondError.message) throw firstError;
+            throw new Error(firstError.message + ' 다른 방식도 실패했어요. ' + secondError.message);
+          }
+        }
+        const { bytes, pageCount } = output;
         const name = file.name.replace(/\.(hwp|hwpx)$/i, '') + '.pdf';
         let blob = new Blob([bytes], { type: 'application/pdf' });
         let message = pageCount + '쪽 · ' + formatBytes(blob.size);
@@ -1454,6 +1482,7 @@ End of NOTICE.
             message += ' · 추가 압축 실패, 변환한 PDF 저장 가능';
           }
         }
+        if (alternativeUsed) message += preferLayout ? ' · 기본 방식으로 저장됨 (잘림 확인 필요)' : ' · 잘림 보완 방식으로 저장됨';
         return { name, blob, message };
       }
     });
